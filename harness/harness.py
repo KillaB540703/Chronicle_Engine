@@ -11,6 +11,7 @@ import subprocess
 import sys
 import json
 import hashlib
+import hmac
 import datetime
 import base64
 from pathlib import Path
@@ -18,6 +19,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
 SYSTEM_ID = "Chronicle_Engine"
+ROOT_DIR = Path(__file__).resolve().parent.parent
+VAULT_DIR = Path(os.environ.get("B3_VAULT_PATH", "/data/data/com.termux/files/home/b3_vault/keys"))
+HMAC_SECRET = (VAULT_DIR / "hmac_secret.key").read_text().strip().encode()
+NONCE_CACHE_FILE = Path(ROOT_DIR / "harness" / "nonce_cache.json")
 
 # ============================================================
 # SOVEREIGN CAGE: Blocking OS-level escapes (Critical Failure #5)
@@ -36,10 +41,36 @@ subprocess.check_call = _block_escape
 subprocess.check_output = _block_escape
 
 # ============================================================
+# SIE: Intent Verification
+# ============================================================
+def check_nonce(nonce):
+    """Prevent replay attacks."""
+    if not NONCE_CACHE_FILE.exists():
+        cache = []
+    else:
+        with open(NONCE_CACHE_FILE, "r") as f:
+            cache = json.load(f)
+            
+    if nonce in cache:
+        return False
+    
+    cache.append(nonce)
+    if len(cache) > 1000: # Keep cache size managed
+        cache.pop(0)
+        
+    with open(NONCE_CACHE_FILE, "w") as f:
+        json.dump(cache, f)
+    return True
+
+def verify_intent(packet):
+    """Verify HMAC of the intent packet."""
+    msg = f"{packet['cmd']}{packet['nonce']}{packet['ts']}".encode()
+    expected_hmac = hmac.new(HMAC_SECRET, msg, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(packet['hmac'], expected_hmac)
+
+# ============================================================
 # HARNESS CORE
 # ============================================================
-
-# Add the system root to sys.path so we can import 'contracts'
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
@@ -59,7 +90,7 @@ except Exception as e:
 OUTPUT_DIR = os.path.join(ROOT_DIR, 'output')
 
 # Sovereign Identity Loading
-PRIVATE_KEY_PATH = ROOT_DIR / "harness" / "keys" / f"{SYSTEM_ID}_private.pem"
+PRIVATE_KEY_PATH = VAULT_DIR / f"{SYSTEM_ID}_private.pem"
 
 def sign_payload(payload_bytes):
     """Sign payload using the system's sovereign private key."""
@@ -109,23 +140,58 @@ def write_output(result: dict):
     print(f"[{SYSTEM_ID}] Output signed, sealed, and written: {filepath}")
     return filepath
 
-def run(payload: dict):
+def run(packet: dict):
     """Entry point. Called by Conductor, Operator, or CLI."""
-    validate_input(payload)
+    # 1. SIE Verification
+    if not check_nonce(packet["nonce"]):
+        print(f"[{SYSTEM_ID}] SECURITY ALERT: Replay attack detected!")
+        sys.exit(1)
+        
+    if not verify_intent(packet):
+        print(f"[{SYSTEM_ID}] SECURITY ALERT: Invalid Intent HMAC!")
+        sys.exit(1)
+        
+    # Core Execution
+    validate_input(packet["cmd"])
     
-    # Placeholder for core logic - to be replaced by system-specific logic
-    result = {
-        "session_id": payload.get("session_id", "unknown"),
-        "input_received": payload.get("input_data", {}),
-        "output": f"{SYSTEM_ID} active. No core engine detected.",
-        "status": "IDLE"
-    }
+    # 2. Functional Logic Injection
+    # Check for a system-specific logic kernel
+    logic_path = ROOT_DIR / "harness" / "logic_kernel.py"
+    if logic_path.exists():
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("logic_kernel", logic_path)
+            logic = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(logic)
+            
+            # All logic kernels must implement 'execute(data)'
+            if hasattr(logic, "execute"):
+                result = logic.execute(packet["cmd"])
+            elif hasattr(logic, "execute_audit") and SYSTEM_ID == "Vigil_Engine":
+                result = logic.execute_audit(packet["cmd"])
+            else:
+                raise AttributeError(f"Logic kernel for {SYSTEM_ID} missing 'execute' entry point.")
+        except Exception as e:
+            print(f"[{SYSTEM_ID}] LOGIC ERROR: {e}")
+            sys.exit(1)
+    else:
+        # Placeholder for core logic
+        result = {
+            "session_id": packet.get("ts", "unknown"),
+            "input_received": packet.get("cmd", {}),
+            "output": f"{SYSTEM_ID} SIE active.",
+            "status": "IDLE"
+        }
     
     return write_output(result)
 
 if __name__ == "__main__":
-    test_payload = {
-        "session_id": "test_run",
-        "input_data": "Blueprint validation"
+    # Test packet
+    test_packet = {
+        "cmd": {"task": "test"},
+        "nonce": "abcdef1234567890",
+        "ts": 1234567890,
+        "hmac": "..." 
     }
-    run(test_payload)
+    # run(test_packet) # Needs valid HMAC for real test
+
